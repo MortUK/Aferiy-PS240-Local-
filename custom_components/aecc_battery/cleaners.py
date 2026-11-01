@@ -62,8 +62,7 @@ def clean_soc(ctx: CleanerContext) -> float | None:
 
     2. **Impossible rate of change**: a SOC change exceeding
        ``soc_max_rate_pct_per_min`` since the last accepted sample is
-       physically impossible (a 2.4 kWh battery at full 2.4 kW shifts SOC
-       by ~1.7%/min at most; >5%/min is always a glitch). Reject.
+       physically implausible for the configured brand. Reject.
 
     Returns ``ctx.raw_value`` to accept, ``None`` to reject.
     """
@@ -105,4 +104,5 @@ def clean_soc(ctx: CleanerContext) -> float | None:
 # in the nice-to-haves doc).
 CLEANERS: dict[str, Any] = {
     "battery_soc": clean_soc,
+    "average_battery_soc": clean_soc,
 }

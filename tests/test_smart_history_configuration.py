@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -32,8 +33,8 @@ def test_smart_history_uses_30_day_model_with_35_day_retention() -> None:
 
     assert constants["_RUNTIME_RECORDER_HISTORY_DAYS"] == 30
     assert constants["_RUNTIME_RECORDER_RETENTION_DAYS"] == 35
-    assert constants["_RUNTIME_RECORDER_PRIMARY_OCCUPIED_DAYS"] == 14
-    assert constants["_RUNTIME_RECORDER_OLDER_DAY_WEIGHT_FACTOR"] == 0.25
+    assert constants["_RUNTIME_RECORDER_PRIMARY_OCCUPIED_DAYS"] == 7
+    assert constants["_RUNTIME_RECORDER_OLDER_DAY_WEIGHT_FACTOR"] == 0.1
 
 
 def test_smart_history_initial_status_uses_30_day_lookback() -> None:
@@ -53,6 +54,40 @@ def test_smart_history_weights_accepted_days_after_filtering() -> None:
     )
 
     assert weighting_position > filter_position
+
+
+def test_recent_week_dominates_history_from_the_reported_away_period() -> None:
+    tree = ast.parse(SENSOR.read_text())
+    sensor_class = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+        and node.name == "AeccRuntimeAtCurrentHouseDemandSensor"
+    )
+    method = next(
+        node
+        for node in sensor_class.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_history_day_weight"
+    )
+    method.decorator_list = []
+    namespace = {
+        "_RUNTIME_RECORDER_MIN_DAY_WEIGHT": 0.35,
+        "_RUNTIME_RECORDER_RECENCY_DECAY": 0.9,
+        "_RUNTIME_RECORDER_PRIMARY_OCCUPIED_DAYS": 7,
+        "_RUNTIME_RECORDER_OLDER_DAY_WEIGHT_FACTOR": 0.1,
+        "_RUNTIME_RECORDER_SAME_WEEKDAY_BOOST": 1.25,
+    }
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(SENSOR), "exec"), namespace)
+    weight_day = namespace["_history_day_weight"]
+    target = datetime(2026, 10, 29, tzinfo=timezone.utc)
+
+    recent_weight, _ = weight_day(7, target - timedelta(days=7), target)
+    older_weight, reasons = weight_day(8, target - timedelta(days=8), target)
+
+    assert recent_weight == 0.664
+    assert older_weight == 0.048
+    assert "older_history_fallback" in reasons
 
 
 def test_occupied_history_profile_is_lifted_to_daily_floor_after_low_usage_period() -> None:

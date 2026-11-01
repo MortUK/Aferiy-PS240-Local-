@@ -34,6 +34,19 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import AeccBatteryCoordinator
+from .smart_planner import (
+    compose_required_usable_energy_kwh as _compose_required_usable_energy_kwh,
+    effective_adaptive_target_adjustment_soc as _effective_adaptive_target_adjustment_soc,
+    maximum_cumulative_solar_surplus_kwh as _maximum_cumulative_solar_surplus_kwh,
+    morning_handover_accuracy_adjustment_soc as _morning_handover_accuracy_adjustment_soc,
+    planned_handover_floor_soc as _planned_handover_floor_soc,
+    protected_morning_bridge_usable_energy_kwh as _protected_morning_bridge_usable_energy_kwh,
+    solar_to_daily_demand_ratio as _solar_to_daily_demand_ratio,
+)
+from .smart_outcomes import (
+    observed_smart_outcome_adjustment_soc as calculate_observed_smart_outcome_adjustment_soc,
+    observed_solar_forecast_shortfall_adjustment_soc as calculate_observed_solar_forecast_shortfall_adjustment_soc,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -113,8 +126,8 @@ _RUNTIME_DEMAND_HISTORY_WINDOW = timedelta(hours=3)
 _RUNTIME_DEMAND_MIN_HISTORY = timedelta(minutes=15)
 _RUNTIME_RECORDER_HISTORY_DAYS = 30
 _RUNTIME_RECORDER_RETENTION_DAYS = 35
-_RUNTIME_RECORDER_PRIMARY_OCCUPIED_DAYS = 14
-_RUNTIME_RECORDER_OLDER_DAY_WEIGHT_FACTOR = 0.25
+_RUNTIME_RECORDER_PRIMARY_OCCUPIED_DAYS = 7
+_RUNTIME_RECORDER_OLDER_DAY_WEIGHT_FACTOR = 0.1
 _RUNTIME_RECORDER_REFRESH_INTERVAL = timedelta(hours=1)
 _RUNTIME_PROFILE_HORIZON = timedelta(hours=24)
 _RUNTIME_PROFILE_INTERVAL = timedelta(minutes=30)
@@ -210,14 +223,14 @@ _OVERNIGHT_BALANCED_SOLAR_PRE_USEFUL_CREDIT_FACTOR = 0.75
 _OVERNIGHT_STRONG_SOLAR_PRE_USEFUL_CREDIT_FACTOR = 0.90
 _OVERNIGHT_ADAPTIVE_MORNING_CREDIT_MIN = -0.15
 _OVERNIGHT_ADAPTIVE_MORNING_CREDIT_MAX = 0.15
-_OVERNIGHT_MORNING_CREDIT_TO_HANDOVER_SOC = 20.0
-_OVERNIGHT_MORNING_HANDOVER_ADJUSTMENT_MAX_SOC = 5.0
 _OVERNIGHT_RECENT_MORNING_UPLIFT_MIN_KWH = 0.15
 _OVERNIGHT_RECENT_MORNING_UPLIFT_MAX_KWH = 1.5
 _OVERNIGHT_RECENT_MORNING_UPLIFT_CAPACITY_FACTOR = 0.15
 _OVERNIGHT_BALANCED_SOLAR_RATIO = 1.0
-_OVERNIGHT_STRONG_SOLAR_RATIO = 1.2
-_OVERNIGHT_CLOSE_CALL_SOLAR_RATIO = 1.15
+# Compare solar against full-day demand; require a 25% surplus before treating
+# a day as reliably strong, with near-threshold days kept in the close-call path.
+_OVERNIGHT_STRONG_SOLAR_RATIO = 1.3
+_OVERNIGHT_CLOSE_CALL_SOLAR_RATIO = 1.3
 _OVERNIGHT_SOLAR_CAPABLE_RATIO = 0.75
 _OVERNIGHT_SOLAR_CAPABLE_MIN_KWH = 6.0
 _OVERNIGHT_NO_USEFUL_SOLAR_CREDIT_FACTOR = 0.65
@@ -271,80 +284,6 @@ def _format_duration(delta: timedelta) -> str:
     if hours:
         return f"{hours}h {minutes}m"
     return f"{minutes}m"
-
-
-def _compose_required_usable_energy_kwh(
-    required_battery_kwh: float,
-    buffer_kwh: float,
-    confidence_adjustment_kwh: float,
-    adaptive_target_adjustment_kwh: float,
-) -> float:
-    """Apply adaptive corrections to demand without consuming safety headroom."""
-    adjusted_demand_kwh = max(
-        0.0,
-        required_battery_kwh + adaptive_target_adjustment_kwh,
-    )
-    return max(
-        0.0,
-        adjusted_demand_kwh + buffer_kwh + confidence_adjustment_kwh,
-    )
-
-
-def _planned_handover_floor_soc(
-    reserve_soc: float,
-    configured_buffer_soc: float,
-) -> float:
-    """Return the intended minimum SOC when useful solar takes over."""
-    return min(
-        _FULL_SOC,
-        max(0.0, reserve_soc) + max(0.0, configured_buffer_soc),
-    )
-
-
-def _effective_adaptive_target_adjustment_soc(
-    requested_adjustment_soc: float,
-    _protect_solar_handover_buffer: bool,
-) -> float:
-    """Apply adaptive target learning; the explicit handover floor stays separate."""
-    # ``minimum_target_soc`` in the caller always enforces reserve + configured
-    # buffer. Keeping that floor separate means observed over-target mornings
-    # can reduce forecast headroom without ever consuming the user's buffer.
-    return requested_adjustment_soc
-
-
-def _observed_smart_outcome_adjustment_soc(outcome: Any) -> float:
-    """Return a small downward correction after a clearly over-target morning."""
-    if not isinstance(outcome, dict) or outcome.get("result") != "too_high":
-        return 0.0
-    try:
-        handover_difference_soc = float(outcome.get("handover_difference_soc"))
-        forecast_error_minutes = float(outcome.get("forecast_error_minutes"))
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(handover_difference_soc) or not math.isfinite(forecast_error_minutes):
-        return 0.0
-
-    # Only learn from a useful-solar handover that arrived materially earlier
-    # than forecast. A capped correction avoids one odd morning collapsing the
-    # target, while the target floor remains absolute.
-    if handover_difference_soc <= 2.0 or forecast_error_minutes > -15.0:
-        return 0.0
-    correction = min(5.0, max(1.0, (handover_difference_soc - 2.0) * 0.25))
-    return -round(correction, 1)
-
-
-def _morning_handover_accuracy_adjustment_soc(
-    adaptive_morning_solar_credit_adjustment: float,
-) -> float:
-    """Convert learned morning under-runs into protected target headroom."""
-    return min(
-        _OVERNIGHT_MORNING_HANDOVER_ADJUSTMENT_MAX_SOC,
-        max(
-            0.0,
-            -adaptive_morning_solar_credit_adjustment
-            * _OVERNIGHT_MORNING_CREDIT_TO_HANDOVER_SOC,
-        ),
-    )
 
 
 def _state_float(
@@ -2386,7 +2325,7 @@ class AeccRuntimeAtCurrentHouseDemandSensor(
                     "recorder_history_interval_minutes": round(_RUNTIME_PROFILE_INTERVAL.total_seconds() / 60, 1),
                     "recorder_history_valid_days": len(daily_averages),
                     "recorder_history_weighting": (
-                        "latest_14_occupied_days_prioritised_with_older_30_day_fallback"
+                        "latest_7_occupied_days_prioritised_with_light_30_day_fallback"
                     ),
                     "recorder_history_uses_complete_rolling_days": True,
                     "recorder_history_primary_occupied_days": (
@@ -3421,8 +3360,8 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             projection.get("useful_solar_start_at")
         )
         observed_smart_outcome_adjustment_soc = (
-            _observed_smart_outcome_adjustment_soc(
-                self.coordinator.latest_smart_outcome
+            calculate_observed_smart_outcome_adjustment_soc(
+                self.coordinator.smart_outcome_history
             )
             if protect_solar_handover_buffer
             else 0.0
@@ -3442,6 +3381,17 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             )
         )
         adaptive_target_adjustment_kwh = capacity_kwh * adaptive_target_adjustment_soc / 100
+        solar_forecast_shortfall_adjustment_soc = (
+            calculate_observed_solar_forecast_shortfall_adjustment_soc(
+                self.coordinator.smart_solar_forecast_history
+            )
+            if not projection.get("solar_unavailable_override")
+            and _as_float(projection.get("projected_peak_solar_kwh")) is not None
+            else 0.0
+        )
+        solar_forecast_shortfall_adjustment_kwh = (
+            capacity_kwh * solar_forecast_shortfall_adjustment_soc / 100
+        )
         morning_handover_accuracy_adjustment_soc = (
             _morning_handover_accuracy_adjustment_soc(
                 _as_float(
@@ -3457,23 +3407,8 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
         base_required_ac_kwh = max(0.0, float(projection["required_start_energy_kwh"]))
         cheap_topup_attrs = self._cheap_rate_topup_attrs(projection, usable_capacity_kwh)
         cheap_topup_target_kwh = _as_float(cheap_topup_attrs.get("cheap_rate_topup_target_kwh"), 0.0) or 0.0
-        required_ac_kwh = max(base_required_ac_kwh, cheap_topup_target_kwh)
+        required_ac_kwh = base_required_ac_kwh
         cheap_topup_attrs["base_required_start_energy_kwh"] = round(base_required_ac_kwh, 3)
-        cheap_topup_attrs["cheap_rate_topup_extra_kwh"] = round(
-            max(0.0, cheap_topup_target_kwh - base_required_ac_kwh),
-            3,
-        )
-        projection = {
-            **projection,
-            **cheap_topup_attrs,
-            "required_start_energy_kwh": round(required_ac_kwh, 3),
-            "required_energy_basis": (
-                "cheap_rate_topup_leaving_forecast_solar_headroom"
-                if cheap_topup_target_kwh > base_required_ac_kwh
-                else projection.get("required_energy_basis")
-            ),
-        }
-        attrs.update(cheap_topup_attrs)
         required_battery_kwh = required_ac_kwh / _OVERNIGHT_DISCHARGE_EFFICIENCY
         loss_allowance_kwh = max(0.0, required_battery_kwh - required_ac_kwh)
         confidence_adjustment_kwh = capacity_kwh * confidence_adjustment_soc / 100
@@ -3482,8 +3417,47 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             buffer_kwh,
             confidence_adjustment_kwh,
             adaptive_target_adjustment_kwh
-            + morning_handover_accuracy_adjustment_kwh,
+            + morning_handover_accuracy_adjustment_kwh
+            + solar_forecast_shortfall_adjustment_kwh,
         )
+        protected_bridge_usable_kwh = _protected_morning_bridge_usable_energy_kwh(
+            base_required_ac_kwh / _OVERNIGHT_DISCHARGE_EFFICIENCY,
+            buffer_kwh,
+            confidence_adjustment_kwh,
+            max(0.0, capacity_kwh * requested_adaptive_target_adjustment_soc / 100),
+            morning_handover_accuracy_adjustment_kwh,
+            solar_forecast_shortfall_adjustment_kwh,
+        )
+        required_usable_before_bridge_protection_kwh = required_usable_kwh
+        # Whole-day learning may reduce optional headroom, never the projected
+        # morning bridge, confidence margin, or configured handover buffer.
+        required_usable_kwh = max(required_usable_kwh, protected_bridge_usable_kwh)
+        required_usable_before_topup_kwh = required_usable_kwh
+        if cheap_topup_attrs.get("cheap_rate_topup_active"):
+            required_usable_kwh = max(required_usable_kwh, cheap_topup_target_kwh)
+        cheap_topup_attrs["cheap_rate_topup_extra_kwh"] = round(
+            max(
+                0.0,
+                min(required_usable_kwh, usable_capacity_kwh)
+                - min(required_usable_before_topup_kwh, usable_capacity_kwh),
+            ),
+            3,
+        )
+        cheap_topup_attrs["cheap_rate_topup_leaves_solar_headroom_kwh"] = round(
+            max(0.0, usable_capacity_kwh - min(required_usable_kwh, usable_capacity_kwh)),
+            3,
+        )
+        projection = {
+            **projection,
+            **cheap_topup_attrs,
+            "required_start_energy_kwh": round(required_ac_kwh, 3),
+            "required_energy_basis": (
+                "cheap_rate_topup_leaving_forecast_solar_headroom"
+                if cheap_topup_attrs["cheap_rate_topup_extra_kwh"] > 0
+                else projection.get("required_energy_basis")
+            ),
+        }
+        attrs.update(cheap_topup_attrs)
         planned_handover_floor_soc = _planned_handover_floor_soc(
             reserve_soc,
             buffer_attrs["configured_buffer_soc"],
@@ -3565,7 +3539,9 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
                     observed_smart_outcome_adjustment_soc,
                     1,
                 ),
-                "adaptive_overnight_target_downward_adjustment_suppressed": False,
+                "adaptive_overnight_target_downward_adjustment_suppressed": (
+                    adaptive_target_adjustment_soc < 0
+                ),
                 "adaptive_overnight_target_adjustment_policy": (
                     "observed_handover_and_whole_day_adaptive_adjustment"
                     if protect_solar_handover_buffer
@@ -3583,6 +3559,17 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
                     morning_handover_accuracy_adjustment_kwh,
                     3,
                 ),
+                "observed_solar_forecast_shortfall_adjustment_soc": round(
+                    solar_forecast_shortfall_adjustment_soc,
+                    1,
+                ),
+                "observed_solar_forecast_shortfall_adjustment_energy_kwh": round(
+                    solar_forecast_shortfall_adjustment_kwh,
+                    3,
+                ),
+                "observed_solar_forecast_shortfall_adjustment_policy": (
+                    "two_of_three_uncurtailed_daily_misses_capped_at_3_soc_points"
+                ),
                 "learned_morning_handover_adjustment_basis": (
                     "completed_morning_soc_accuracy"
                     if morning_handover_accuracy_adjustment_soc > 0
@@ -3594,6 +3581,20 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
                 "grid_charge_efficiency": _OVERNIGHT_GRID_CHARGE_EFFICIENCY,
                 "battery_loss_allowance_kwh": round(loss_allowance_kwh, 3),
                 "required_battery_energy_before_buffer_kwh": round(required_battery_kwh, 3),
+                "required_usable_energy_before_bridge_protection_kwh": round(
+                    required_usable_before_bridge_protection_kwh,
+                    3,
+                ),
+                "protected_forecast_bridge_usable_energy_kwh": round(
+                    protected_bridge_usable_kwh,
+                    3,
+                ),
+                "observed_outcome_learning_cannot_reduce_forecast_bridge": (
+                    observed_smart_outcome_adjustment_soc < 0
+                ),
+                "adaptive_negative_adjustment_suppressed_by_bridge_floor": (
+                    adaptive_target_adjustment_soc < 0
+                ),
                 "required_usable_energy_before_rounding_kwh": round(required_usable_kwh, 3),
                 "uncovered_shortfall_kwh": round(uncovered_shortfall_kwh, 3),
                 "stored_charge_needed_to_target_kwh": (
@@ -3649,6 +3650,14 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
         source = projection.get("solar_forecast_source")
         solar_ratio = _as_float(projection.get("solar_to_demand_ratio"), 0.0) or 0.0
         solar_surplus_kwh = _as_float(projection.get("projected_solar_surplus_kwh"), 0.0) or 0.0
+        timed_solar_headroom_kwh = _maximum_cumulative_solar_surplus_kwh(
+            projection.get("_battery_flow_segments")
+        )
+        solar_headroom_kwh = (
+            timed_solar_headroom_kwh
+            if timed_solar_headroom_kwh is not None
+            else solar_surplus_kwh
+        )
         solar_covers_day = bool(projection.get("solar_covers_day"))
         close_call = 0 < solar_ratio < _OVERNIGHT_CLOSE_CALL_SOLAR_RATIO
         apply_topup = (
@@ -3657,7 +3666,10 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             and usable_capacity_kwh > 0
             and (not solar_covers_day or close_call)
         )
-        target_kwh = max(0.0, usable_capacity_kwh - solar_surplus_kwh) if apply_topup else 0.0
+        # Use the largest cumulative net surplus in forecast order. Demand
+        # before a later solar peak creates battery room, so those intervals
+        # must not be counted as if all solar surplus arrives at once.
+        target_kwh = max(0.0, usable_capacity_kwh - solar_headroom_kwh) if apply_topup else 0.0
         target_kwh = min(max(0.0, target_kwh), max(0.0, usable_capacity_kwh))
         if not apply_topup:
             reason = "strong_solar_day_or_no_timed_forecast"
@@ -3670,11 +3682,23 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             "cheap_rate_topup_reason": reason,
             "cheap_rate_topup_target_kwh": round(target_kwh, 3),
             "cheap_rate_topup_leaves_solar_headroom_kwh": round(
-                max(0.0, usable_capacity_kwh - target_kwh),
+                solar_headroom_kwh if apply_topup else 0.0,
                 3,
             ),
             "cheap_rate_topup_solar_surplus_kwh": round(solar_surplus_kwh, 3),
+            "cheap_rate_topup_solar_headroom_basis": (
+                "maximum_cumulative_timed_net_solar_surplus"
+                if timed_solar_headroom_kwh is not None
+                else "total_solar_surplus_fallback"
+            ),
+            "cheap_rate_topup_required_solar_headroom_kwh": round(
+                solar_headroom_kwh if apply_topup else 0.0,
+                3,
+            ),
             "cheap_rate_topup_close_call_ratio": _OVERNIGHT_CLOSE_CALL_SOLAR_RATIO,
+            "cheap_rate_topup_target_basis": (
+                "usable_energy_above_reserve_leaving_projected_solar_surplus"
+            ),
         }
 
     def _dynamic_buffer_soc(
@@ -3921,6 +3945,10 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
         stale_guard_attrs: dict[str, Any],
     ) -> dict[str, Any]:
         projected_house_kwh = _as_float(projection.get("projected_peak_house_demand_kwh"), 0.0) or 0.0
+        projected_daily_house_kwh = _as_float(
+            projection.get("projected_daily_house_demand_kwh"),
+            projected_house_kwh,
+        ) or 0.0
         projected_solar_kwh = _as_float(projection.get("projected_peak_solar_kwh"), 0.0) or 0.0
         pre_sunrise_need_kwh = _as_float(
             projection.get("pre_sunrise_need_kwh", projection.get("morning_pre_solar_shortfall_kwh")),
@@ -3958,6 +3986,7 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             "reserve_soc": round(reserve_soc, 1),
             "battery_capacity_kwh": round(capacity_kwh, 3),
             "projected_house_demand_kwh": round(projected_house_kwh, 3),
+            "projected_daily_house_demand_kwh": round(projected_daily_house_kwh, 3),
             "projected_solar_kwh": round(projected_solar_kwh, 3),
             "configured_buffer_soc": buffer_attrs.get("configured_buffer_soc"),
             "planned_useful_solar_handover_floor_soc": round(
@@ -3985,6 +4014,12 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             "cheap_rate_topup_leaves_solar_headroom_kwh": projection.get(
                 "cheap_rate_topup_leaves_solar_headroom_kwh"
             ),
+            "cheap_rate_topup_solar_headroom_basis": projection.get(
+                "cheap_rate_topup_solar_headroom_basis"
+            ),
+            "cheap_rate_topup_required_solar_headroom_kwh": projection.get(
+                "cheap_rate_topup_required_solar_headroom_kwh"
+            ),
             "no_useful_solar_forecast": projection.get("no_useful_solar_forecast"),
             "solar_credit_mode": projection.get("solar_credit_mode"),
             "solar_unavailable_override": projection.get("solar_unavailable_override"),
@@ -4001,7 +4036,9 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             "stale_data_guard_min_soc": stale_guard_attrs.get("stale_data_guard_min_soc"),
         }
         summary = (
-            f"Demand {projected_house_kwh:.1f} kWh - solar {projected_solar_kwh:.1f} kWh; "
+            f"24-hour demand {projected_daily_house_kwh:.1f} kWh "
+            f"(peak window {projected_house_kwh:.1f} kWh) - "
+            f"solar {projected_solar_kwh:.1f} kWh; "
             f"Pre-Sunrise Need {pre_sunrise_need_kwh:.2f} kWh; "
             f"losses {loss_allowance_kwh:.2f} kWh; buffer {buffer_soc:.0f}%"
         )
@@ -4379,7 +4416,16 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             current = segment_end
 
         no_useful_solar_forecast = useful_solar_start_at is None
-        solar_to_demand_ratio = solar_kwh / demand_kwh if demand_kwh > 0 else 0.0
+        daily_demand_kwh = max(
+            0.0,
+            (self._recorder_average_demand_w or fallback_demand_w) * 24 / 1000,
+        )
+        solar_to_demand_ratio = _solar_to_daily_demand_ratio(
+            solar_kwh,
+            daily_demand_kwh,
+            demand_kwh,
+        )
+        comparable_daily_demand_kwh = max(daily_demand_kwh, demand_kwh)
         if no_useful_solar_forecast:
             base_pre_sunrise_solar_credit_factor = _OVERNIGHT_NO_USEFUL_SOLAR_CREDIT_FACTOR
             solar_credit_mode = "low_solar_day_partial_forecast_credit"
@@ -4435,7 +4481,7 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             and solar_kwh >= _OVERNIGHT_SOLAR_CAPABLE_MIN_KWH
             and solar_to_demand_ratio >= _OVERNIGHT_SOLAR_CAPABLE_RATIO
         )
-        solar_covers_day = solar_kwh >= demand_kwh
+        solar_covers_day = solar_kwh >= comparable_daily_demand_kwh
         if solar_capable_day and solar_covers_day:
             required_start_energy_kwh = max(
                 maximum_deficit_before_useful_solar_kwh,
@@ -4472,6 +4518,7 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             ),
             "solar_forecast_path": None if solar_unavailable else self._forecast_cache_path,
             "projected_peak_house_demand_kwh": round(demand_kwh, 3),
+            "projected_daily_house_demand_kwh": round(comparable_daily_demand_kwh, 3),
             "projected_peak_solar_kwh": round(solar_kwh, 3),
             "projected_solar_surplus_kwh": round(solar_surplus_kwh, 3),
             "solar_unavailable_override": solar_unavailable,
@@ -4480,7 +4527,10 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             "required_energy_basis": required_energy_basis,
             "solar_capable_day": solar_capable_day,
             "solar_covers_day": solar_covers_day,
-            "whole_day_net_shortfall_kwh": round(max(0.0, demand_kwh - solar_kwh), 3),
+            "whole_day_net_shortfall_kwh": round(
+                max(0.0, comparable_daily_demand_kwh - solar_kwh),
+                3,
+            ),
             "post_sunset_need_kwh": round(post_sunset_need_kwh, 3),
             "post_sunset_start_at": (
                 post_sunset_start_at.isoformat() if post_sunset_start_at else None

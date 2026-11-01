@@ -121,7 +121,9 @@ CONF_BRAND_PROFILE_KEY = "brand_profile"
 BRAND_PROFILES: dict[str, dict[str, float | int]] = {
     "AFERIY": {
         "soc_zero_reject_during_active_w": 100,
-        "soc_max_rate_pct_per_min": 8.0,
+        # A PS240 stack cannot change SOC at this rate under normal operation;
+        # allow generous headroom while filtering abrupt telemetry glitches.
+        "soc_max_rate_pct_per_min": 2.0,
         "hold_last_value_seconds": 120,
     },
     "Lunergy": {

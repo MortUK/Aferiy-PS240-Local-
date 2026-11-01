@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.7.13
+
+- Make low-solar overnight top-up headroom time-aware: battery use before a
+  later solar surplus now creates room, instead of reserving space for all
+  surplus as though it arrived at once.
+- Compare the solar forecast with full-day household demand, prioritise the
+  latest seven occupied demand days, and retain older days as light fallback.
+- Persist compact solar forecast-versus-actual results and apply only a small
+  adaptive charge margin after repeated, uncurtailed forecast misses.
+- Tighten AFERIY SOC glitch filtering, apply the same cleaner to average SOC,
+  and cancel entry-owned overnight work cleanly when unloading the integration.
+- Include SMART solar-accuracy history in diagnostics and improve control-state
+  consistency after unsuccessful SOC-limit writes.
+
 ## 1.7.12
 
 - Added a 1% SOC start margin to SMART overnight charging so the battery bank

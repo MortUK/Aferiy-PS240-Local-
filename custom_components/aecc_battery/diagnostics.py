@@ -59,8 +59,13 @@ _REDACT_KEYS = {
     "serial",
     "device_serial",
     "StorageSN",
+    "StorageSn",
+    "storageSn",
     "datalogSn",
     "deviceSn",
+    "DeviceSN",
+    "DevAddr",
+    "devAddr",
     # Defensive: never leak credentials or location even if the device
     # surprises us by returning them in a future firmware
     "password",
@@ -194,6 +199,8 @@ async def async_get_config_entry_diagnostics(
         "completed_count": len(coordinator.smart_outcome_history),
         "pending": coordinator.pending_smart_outcome,
         "history": coordinator.smart_outcome_history,
+        "solar_forecast_history_limit": 30,
+        "solar_forecast_history": coordinator.smart_solar_forecast_history,
     }
 
     payload: dict[str, Any] = {
