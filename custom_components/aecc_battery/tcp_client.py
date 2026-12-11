@@ -96,6 +96,8 @@ class AeccTcpClient:
                     while True:
                         chunk = await reader.read(4096)
                         if not chunk:
+                            self._connected = False
+                            await self._close_failed_connection()
                             return None
                         buffer += chunk
                         try:
@@ -108,12 +110,18 @@ class AeccTcpClient:
                     len(buffer),
                     buffer.decode("utf-8", errors="replace") if buffer else "(empty)",
                 )
+                self._connected = False
+                await self._close_failed_connection()
                 return None
             except (ConnectionResetError, OSError, asyncio.IncompleteReadError) as exc:
                 _LOGGER.debug("DeviceManagement probe connection error: %s", exc)
+                self._connected = False
+                await self._close_failed_connection()
                 return None
             except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError) as exc:
                 _LOGGER.debug("DeviceManagement probe error: %s", exc)
+                self._connected = False
+                await self._close_failed_connection()
                 return None
 
     # ── Low-level ──────────────────────────────────────────────────────────

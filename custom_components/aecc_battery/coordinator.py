@@ -269,8 +269,10 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
         }
         self._overnight_last_action: str | None = None
         self._overnight_last_action_at: datetime | None = None
+        self._overnight_last_charge_target_soc: int | None = None
         self._overnight_last_window_key: str | None = None
         self._overnight_last_restored_window_key: str | None = None
+        self._overnight_pending_restore_window_key: str | None = None
         self._overnight_scheduler_started_charge: bool = False
         self._overnight_charge_confirm_count: int = 0
         self._overnight_last_trusted_soc: float | None = None
@@ -1359,6 +1361,8 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
             mode = OVERNIGHT_CHARGE_MODE_DISABLED
         self.overnight_charging_mode = mode
         if mode == OVERNIGHT_CHARGE_MODE_DISABLED:
+            self._overnight_last_charge_target_soc = None
+            self._overnight_pending_restore_window_key = None
             self._clear_overnight_locked_target()
             self._set_overnight_off_status()
         self._schedule_overnight_evaluation()
@@ -1427,11 +1431,20 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
             self._set_overnight_off_status()
             return
         if self._overnight_last_window_key != window["key"]:
+            previous_window_key = self._overnight_last_window_key
+            previous_started_charge = self._overnight_scheduler_started_charge
             self._overnight_last_window_key = window["key"]
             self._overnight_scheduler_started_charge = False
             self._overnight_last_action = None
+            self._overnight_last_charge_target_soc = None
             self._reset_overnight_charge_confirmation()
             self._clear_overnight_locked_target()
+            if (
+                previous_window_key is not None
+                and previous_started_charge
+                and self._overnight_last_restored_window_key != previous_window_key
+            ):
+                self._overnight_pending_restore_window_key = previous_window_key
 
         target_locked = False
         if (
@@ -1555,6 +1568,27 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
             "reported_storage_slot_count": len(self._last_reported_storage_topology),
         }
 
+        pending_restore_key = self._overnight_pending_restore_window_key
+        if (
+            now < window["effective_start"]
+            and (
+                self._overnight_scheduler_started_charge
+                or (
+                    pending_restore_key is not None
+                    and self._overnight_last_restored_window_key != pending_restore_key
+                )
+            )
+        ):
+            self._reset_overnight_charge_confirmation()
+            restore_key = pending_restore_key or self._overnight_last_window_key or window["key"]
+            await self._overnight_restore(
+                restore_key,
+                "Restoring Self-Gen",
+                "The previous overnight charge window has ended; restoring Self-Gen/Zero Export.",
+                base_attrs,
+            )
+            return
+
         if target_soc is None:
             self._reset_overnight_charge_confirmation()
             self._set_overnight_status(
@@ -1575,14 +1609,6 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
 
         if now < window["effective_start"]:
             self._reset_overnight_charge_confirmation()
-            if self._overnight_scheduler_started_charge:
-                await self._overnight_restore(
-                    self._overnight_last_window_key or window["key"],
-                    "Restoring Self-Gen",
-                    "The previous overnight charge window has ended; restoring Self-Gen/Zero Export.",
-                    base_attrs,
-                )
-                return
             self._set_overnight_status(
                 "Waiting for off-peak",
                 "Waiting until 1 minute after the cheap-rate window starts.",
@@ -1631,6 +1657,12 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
                     return
                 await self._overnight_charge_to_target(target_soc, base_attrs)
             elif self._overnight_scheduler_started_charge:
+                if (
+                    self._overnight_last_charge_target_soc != target_soc
+                    and current_soc < float(target_soc)
+                ):
+                    await self._overnight_charge_to_target(target_soc, base_attrs)
+                    return
                 self._remember_overnight_trusted_soc(current_soc)
                 self._reset_overnight_charge_confirmation()
                 self._set_overnight_status(
@@ -1721,7 +1753,10 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
         target_soc: int,
         base_attrs: dict[str, Any],
     ) -> None:
-        if self._overnight_last_action == "charge":
+        if (
+            self._overnight_last_action == "charge"
+            and self._overnight_last_charge_target_soc == target_soc
+        ):
             self._set_overnight_status(
                 "Charging to target",
                 f"Charging until System Average SOC is above {target_soc}%.",
@@ -1747,6 +1782,7 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
             self._overnight_locked_target_charged_during_window = True
             self._overnight_last_action = "charge"
             self._overnight_last_action_at = datetime.now(UTC)
+            self._overnight_last_charge_target_soc = target_soc
             self.commanded_operating_mode = "Charge"
             self._set_overnight_status(
                 "Charging to target",
@@ -1781,8 +1817,10 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
             solar_unavailable_reset = bool(self.solar_unavailable_override)
             self.solar_unavailable_override = False
             self._overnight_last_restored_window_key = window_key
+            self._overnight_pending_restore_window_key = None
             self._overnight_last_action = "restore_self_gen"
             self._overnight_last_action_at = datetime.now(UTC)
+            self._overnight_last_charge_target_soc = None
             self._overnight_scheduler_started_charge = False
             self._clear_overnight_locked_target()
             self._set_overnight_status(
@@ -1906,6 +1944,8 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
             "useful_solar_start_at",
             "solar_credit_mode",
             "solar_unavailable_override",
+            "cheap_rate_topup_active",
+            "cheap_rate_topup_extra_kwh",
         )
         context = {
             key: breakdown.get(key, attrs.get(key))
@@ -2184,6 +2224,8 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
         minimum_soc, buffer_soc, reserve_floor_soc = self._reserve_floor_soc_for_plan(plan)
         spare_soc = round(current_soc - reserve_floor_soc, 1)
         shortfall_kwh = self._safe_float(plan.get("whole_day_net_shortfall_kwh")) or 0.0
+        cheap_topup_extra_kwh = self._safe_float(plan.get("cheap_rate_topup_extra_kwh")) or 0.0
+        cheap_topup_active = bool(plan.get("cheap_rate_topup_active")) and cheap_topup_extra_kwh > 0.05
         scored = shortfall_kwh > 0.05
         tolerance_soc = 2.0
         carry_in_not_scored = bool(
@@ -2192,6 +2234,11 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
             and plan.get("started_above_target")
             and not plan.get("charged_during_window")
             and not plan.get("reached_or_below_target")
+        )
+        cheap_topup_not_scored = bool(
+            scored
+            and cheap_topup_active
+            and spare_soc >= -tolerance_soc
         )
         if not scored:
             accuracy_state = 0.0
@@ -2207,6 +2254,14 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
             reason = (
                 "Battery started off-peak above the SMART target and never reached the target line, "
                 "so spare SOC is carry-in energy rather than an overcharge error."
+            )
+        elif cheap_topup_not_scored:
+            accuracy_state = 0.0
+            scored = False
+            result = "not_scored_cheap_rate_topup"
+            reason = (
+                "Cheap-rate top-up intentionally charged extra energy while leaving solar headroom, "
+                "so spare SOC above reserve is expected rather than an overcharge error."
             )
         elif spare_soc > tolerance_soc:
             accuracy_state = spare_soc
@@ -2496,7 +2551,7 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
                 return None
             results: list[dict[str, Any]] = []
             for reg, expected_val in expected.items():
-                actual_val = actual.get(reg) or actual.get(int(reg))
+                actual_val = actual[reg] if reg in actual else actual.get(int(reg))
                 if reg == REG_CONTROL_TIME1:
                     # Schedule slot is a CSV string, device may reorder or
                     # rewrite parts. Log-only, no equality check.
@@ -2965,7 +3020,7 @@ class AeccBatteryCoordinator(SmartOutcomeTrackingMixin, DataUpdateCoordinator[di
             _LOGGER.debug("Control parameters empty, response keys: %s", list(resp.keys()))
 
         def _int(key: str) -> int | None:
-            val = params.get(key) or params.get(int(key))
+            val = params[key] if key in params else params.get(int(key))
             if val is None:
                 return None
             try:

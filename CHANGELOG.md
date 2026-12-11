@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.7.14
+
+- Require every configured Home Assistant `person` to have a live device
+  tracker (plus a valid `zone.home` state and historical person coverage)
+  before trusting empty-house detection; otherwise default safely to occupied
+  demand assumptions and expose coverage diagnostics.
+- Re-send the updated `Charge` SOC target when SMART rolling re-checks raise
+  the locked overnight target, preserve pending Self-Gen restoration across
+  off-peak window rollover if the end-of-window poll was missed, and skip
+  overcharge penalties on deliberate cheap-rate top-up days.
+- Align SMART sensor local-day/peak-window boundaries with Home Assistant's
+  configured timezone, propagate recent morning demand uplift onto
+  pre-useful-solar deficits, fix `0`-value register readback verification, and
+  close the shared TCP socket on `DeviceManagement` probe timeouts/errors.
+
 ## 1.7.13
 
 - Make low-solar overnight top-up headroom time-aware: battery use before a

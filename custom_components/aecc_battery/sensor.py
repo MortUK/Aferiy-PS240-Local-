@@ -22,9 +22,10 @@ from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from homeassistant.util.dt import utcnow
+from homeassistant.util.dt import as_local, utcnow
 
 from .const import (
+    CONF_DEPENDENCY_HOME_OCCUPANCY,
     CONF_OFF_PEAK_END,
     CONF_OFF_PEAK_START,
     CONF_TARIFF_PRESET,
@@ -310,6 +311,86 @@ def _house_empty_from_state(state: str | None) -> tuple[bool | None, int | None]
     if state in ("not_home", "away"):
         return True, 0
     return None, None
+
+
+def _presence_tracking_available(hass: HomeAssistant) -> bool:
+    """Return whether every configured Home Assistant person has a live tracker.
+
+    ``zone.home`` is zero both when everyone is away and when presence tracking
+    is missing or partial. Requiring all configured ``person`` entities to have
+    a known state backed by a live ``device_tracker.*`` source avoids falsely
+    marking the house empty when another household member is untracked or
+    offline.
+    """
+    people = list(hass.states.async_all("person"))
+    if not people:
+        return False
+    for person in people:
+        if person.state in ("unknown", "unavailable"):
+            return False
+        source = person.attributes.get("source")
+        if not isinstance(source, str) or not source.startswith("device_tracker."):
+            return False
+        tracker = hass.states.get(source)
+        if tracker is None or tracker.state in ("unknown", "unavailable"):
+            return False
+    return True
+
+
+def _presence_tracking_status(hass: HomeAssistant) -> dict[str, Any]:
+    """Return structured presence-coverage diagnostics without leaking PII."""
+    people = list(hass.states.async_all("person"))
+    total_people = len(people)
+    if total_people == 0:
+        return {
+            "available": False,
+            "status": "disabled_no_persons_configured",
+            "total_people": 0,
+            "tracked_people": 0,
+            "untracked_people": 0,
+        }
+
+    tracked_people = 0
+    for person in people:
+        if person.state in ("unknown", "unavailable"):
+            continue
+        source = person.attributes.get("source")
+        if not isinstance(source, str) or not source.startswith("device_tracker."):
+            continue
+        tracker = hass.states.get(source)
+        if tracker is not None and tracker.state not in ("unknown", "unavailable"):
+            tracked_people += 1
+
+    untracked_people = total_people - tracked_people
+    if untracked_people > 0:
+        return {
+            "available": False,
+            "status": "disabled_incomplete_person_coverage",
+            "total_people": total_people,
+            "tracked_people": tracked_people,
+            "untracked_people": untracked_people,
+        }
+
+    zone_state = hass.states.get(_HOUSE_OCCUPANCY_ENTITY)
+    house_empty, _occupants = _house_empty_from_state(
+        zone_state.state if zone_state is not None else None
+    )
+    if house_empty is None:
+        return {
+            "available": False,
+            "status": "disabled_zone_home_unavailable",
+            "total_people": total_people,
+            "tracked_people": tracked_people,
+            "untracked_people": 0,
+        }
+
+    return {
+        "available": True,
+        "status": "active_all_persons_tracked",
+        "total_people": total_people,
+        "tracked_people": tracked_people,
+        "untracked_people": 0,
+    }
 
 
 def _state_power_w(hass: HomeAssistant, entity_id: str) -> float | None:
@@ -1536,13 +1617,13 @@ class AeccHouseDemandDailySensor(AeccHouseDemandEnergyBase):
         await super().async_added_to_hass()
         last_state = await self.async_get_last_state()
         restored_date = last_state.attributes.get("local_date") if last_state else None
-        current_date = datetime.now().astimezone().date().isoformat()
+        current_date = as_local(utcnow()).date().isoformat()
         if restored_date != current_date:
             self._accumulated_kwh = 0.0
         self._local_date = current_date
 
     def _reset_if_needed(self, now: datetime) -> None:
-        local_date = now.astimezone().date().isoformat()
+        local_date = as_local(now).date().isoformat()
         if self._local_date is None:
             self._local_date = local_date
         if local_date != self._local_date:
@@ -2102,6 +2183,10 @@ class AeccRuntimeAtCurrentHouseDemandSensor(
 
     def _current_recorder_history_attrs(self, now: datetime) -> dict[str, Any]:
         attrs = dict(self._recorder_history_attrs)
+        presence_status = _presence_tracking_status(self.hass)
+        attrs["recorder_history_away_detection_status"] = presence_status["status"]
+        attrs["recorder_history_presence_total_people"] = presence_status["total_people"]
+        attrs["recorder_history_presence_tracked_people"] = presence_status["tracked_people"]
         if self._last_recorder_refresh is not None:
             attrs["recorder_history_age_minutes"] = round(
                 (now - self._last_recorder_refresh).total_seconds() / 60,
@@ -2134,7 +2219,7 @@ class AeccRuntimeAtCurrentHouseDemandSensor(
             recorder = get_instance(self.hass)
             daily_results: list[dict[str, Any]] = []
             skipped_away_days: list[dict[str, Any]] = []
-            local_now = now.astimezone()
+            local_now = as_local(now)
             self._recorder_profile_start = now
 
             # Each window is a complete rolling 24-hour period ending at the
@@ -2290,16 +2375,11 @@ class AeccRuntimeAtCurrentHouseDemandSensor(
                 }
             else:
                 average_w = total_watt_seconds / total_duration_seconds
-                average_window_energy_kwh = (
-                    total_watt_seconds / max(total_history_weight, 1.0) / 3_600_000
-                )
+                average_window_energy_kwh = average_w * 24 / 1000
                 profile_floor_applied = False
                 profile_floor_scale = 1.0
                 profile_floor_kwh: float | None = None
-                occupancy_state = self.hass.states.get(_HOUSE_OCCUPANCY_ENTITY)
-                house_empty, _occupants = _house_empty_from_state(
-                    occupancy_state.state if occupancy_state is not None else None
-                )
+                house_empty, _occupants = self._house_empty_state()
                 if house_empty is False and 0 < average_window_energy_kwh < _OCCUPIED_DAILY_DEMAND_FLOOR_KWH:
                     profile_floor_kwh = _OCCUPIED_DAILY_DEMAND_FLOOR_KWH
                     profile_floor_scale = profile_floor_kwh / average_window_energy_kwh
@@ -2560,6 +2640,8 @@ class AeccRuntimeAtCurrentHouseDemandSensor(
         start: datetime,
         end: datetime,
     ) -> tuple[float | None, str]:
+        if not _presence_tracking_available(self.hass):
+            return None, _HOUSE_OCCUPANCY_ENTITY
         try:
             history = await recorder.async_add_executor_job(
                 state_changes_during_period,
@@ -2579,10 +2661,46 @@ class AeccRuntimeAtCurrentHouseDemandSensor(
                 exc,
             )
             return None, _HOUSE_OCCUPANCY_ENTITY
-        return (
-            self._away_ratio_from_history(history.get(_HOUSE_OCCUPANCY_ENTITY, []), start, end),
-            _HOUSE_OCCUPANCY_ENTITY,
+        away_ratio = self._away_ratio_from_history(
+            history.get(_HOUSE_OCCUPANCY_ENTITY, []),
+            start,
+            end,
         )
+        if away_ratio is None or away_ratio < 0.5:
+            return away_ratio, _HOUSE_OCCUPANCY_ENTITY
+
+        # Confirm every person had live presence coverage during this historical
+        # window so newly added tracking cannot reclassify older unconfigured
+        # days (when zone.home was already "0") as empty-house days.
+        for person in self.hass.states.async_all("person"):
+            try:
+                person_history = await recorder.async_add_executor_job(
+                    state_changes_during_period,
+                    self.hass,
+                    start,
+                    end,
+                    person.entity_id,
+                    True,
+                    False,
+                    None,
+                    True,
+                )
+            except Exception as exc:
+                _LOGGER.debug(
+                    "Could not read person presence history for %s: %s",
+                    person.entity_id,
+                    exc,
+                )
+                return None, _HOUSE_OCCUPANCY_ENTITY
+            valid_ratio = self._valid_presence_ratio_from_history(
+                person_history.get(person.entity_id, []),
+                start,
+                end,
+            )
+            if valid_ratio is None or valid_ratio <= 0.5:
+                return None, _HOUSE_OCCUPANCY_ENTITY
+
+        return away_ratio, _HOUSE_OCCUPANCY_ENTITY
 
     @staticmethod
     def _away_ratio_from_history(states: list[Any], start: datetime, end: datetime) -> float | None:
@@ -2602,7 +2720,7 @@ class AeccRuntimeAtCurrentHouseDemandSensor(
 
         samples.sort(key=lambda item: item[0])
         if samples[0][0] > start:
-            samples.insert(0, (start, samples[0][1]))
+            samples.insert(0, (start, "unknown"))
         if samples[-1][0] < end:
             samples.append((end, samples[-1][1]))
 
@@ -2619,6 +2737,43 @@ class AeccRuntimeAtCurrentHouseDemandSensor(
                 away_seconds += max(0.0, (next_time - current_time).total_seconds())
 
         return away_seconds / total_seconds
+
+    @staticmethod
+    def _valid_presence_ratio_from_history(
+        states: list[Any],
+        start: datetime,
+        end: datetime,
+    ) -> float | None:
+        samples: list[tuple[datetime, str]] = []
+        for state in states:
+            sample_time = state.last_updated.astimezone(UTC)
+            if sample_time < start:
+                sample_time = start
+            if sample_time > end:
+                continue
+            samples.append((sample_time, str(state.state)))
+
+        if not samples:
+            return None
+
+        samples.sort(key=lambda item: item[0])
+        if samples[0][0] > start:
+            samples.insert(0, (start, "unknown"))
+        if samples[-1][0] < end:
+            samples.append((end, samples[-1][1]))
+
+        total_seconds = max(0.0, (end - start).total_seconds())
+        if total_seconds <= 0:
+            return None
+
+        valid_seconds = 0.0
+        for index in range(len(samples) - 1):
+            current_time, current_state = samples[index]
+            next_time, _next_state = samples[index + 1]
+            if current_state not in ("unknown", "unavailable"):
+                valid_seconds += max(0.0, (next_time - current_time).total_seconds())
+
+        return valid_seconds / total_seconds
 
     async def _async_raw_power_flow_history(
         self,
@@ -3292,7 +3447,7 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
         solar_unavailable_entity = self._solar_availability_entity_id()
         attrs: dict[str, Any] = {
             "calculated_at": now.isoformat(),
-            "recommendation_local_date": now.astimezone().date().isoformat(),
+            "recommendation_local_date": as_local(now).date().isoformat(),
             "tariff_preset": tariff_preset,
             "off_peak_start": off_peak_start,
             "off_peak_end": off_peak_end,
@@ -4085,7 +4240,7 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
         return stored_kwh / capacity_kwh * 100
 
     def _target_jump_guard_attrs(self, target_soc: int, now: datetime) -> dict[str, Any]:
-        local_date = now.astimezone().date().isoformat()
+        local_date = as_local(now).date().isoformat()
         previous = self._previous_recommended_soc
         if previous is None:
             return {
@@ -4194,7 +4349,7 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
         off_peak_start, off_peak_end, _tariff_preset = self._off_peak_window_options()
         peak_start_hour, peak_start_minute, _ = _parse_hhmm(off_peak_end, DEFAULT_OFF_PEAK_END)
         peak_end_hour, peak_end_minute, _ = _parse_hhmm(off_peak_start, DEFAULT_OFF_PEAK_START)
-        local_now = now.astimezone()
+        local_now = as_local(now)
         start = local_now.replace(
             hour=peak_start_hour,
             minute=peak_start_minute,
@@ -4228,6 +4383,8 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             else:
                 net_meter_kwh = house_daily_kwh
 
+        presence_status = _presence_tracking_status(self.hass)
+        occupancy_tracking_available = bool(presence_status["available"])
         house_empty, occupants = self._house_empty_state()
         demand_floor_kwh = (
             _EMPTY_HOUSE_DAILY_DEMAND_FLOOR_KWH
@@ -4246,7 +4403,19 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             "house_empty_mode": house_empty,
             "house_occupants": occupants,
             "house_occupancy_entity": _HOUSE_OCCUPANCY_ENTITY,
-            "house_occupancy_basis": "home_zone_empty",
+            "house_occupancy_tracking_available": occupancy_tracking_available,
+            "house_occupancy_tracking_status": presence_status["status"],
+            "house_occupancy_person_count": presence_status["total_people"],
+            "house_occupancy_tracked_person_count": presence_status["tracked_people"],
+            "house_occupancy_untracked_person_count": presence_status["untracked_people"],
+            "house_occupancy_confirmed_in_options": bool(
+                self._config_entry.options.get(CONF_DEPENDENCY_HOME_OCCUPANCY, False)
+            ),
+            "house_occupancy_basis": (
+                "home_zone_empty_with_all_persons_tracked"
+                if occupancy_tracking_available
+                else "presence_incomplete_or_unconfigured_assume_occupied"
+            ),
             "away_mode": house_empty,
             "away_mode_entity": _HOUSE_OCCUPANCY_ENTITY,
             "away_mode_basis": "deprecated_alias_for_house_empty_mode",
@@ -4278,11 +4447,15 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
         return house_empty
 
     def _house_empty_state(self) -> tuple[bool, int | None]:
+        if not _presence_tracking_available(self.hass):
+            return False, None
         state = self.hass.states.get(_HOUSE_OCCUPANCY_ENTITY)
         if state is None:
             return False, None
-        house_empty, _occupants = _house_empty_from_state(state.state)
-        return bool(house_empty), _occupants
+        house_empty, occupants = _house_empty_from_state(state.state)
+        if house_empty is None:
+            return False, None
+        return house_empty, occupants
 
     def _project_peak_window(
         self,
@@ -4484,14 +4657,17 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
         solar_covers_day = solar_kwh >= comparable_daily_demand_kwh
         if solar_capable_day and solar_covers_day:
             required_start_energy_kwh = max(
-                maximum_deficit_before_useful_solar_kwh,
+                maximum_deficit_before_useful_solar_kwh + recent_morning_uplift_kwh,
                 pre_sunrise_guard_need_kwh,
             )
             required_energy_basis = (
                 "maximum_deficit_until_useful_solar_on_solar_capable_day"
             )
         else:
-            required_start_energy_kwh = max(maximum_deficit_kwh, pre_sunrise_guard_need_kwh)
+            required_start_energy_kwh = max(
+                maximum_deficit_kwh + recent_morning_uplift_kwh,
+                pre_sunrise_guard_need_kwh,
+            )
             required_energy_basis = "maximum_peak_window_deficit"
         post_sunset_start_at: datetime | None = None
         post_sunset_need_kwh = 0.0
