@@ -11,6 +11,8 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 SENSOR = ROOT / "custom_components" / "aecc_battery" / "sensor.py"
 UTC = timezone.utc
+NOW = datetime(2026, 12, 12, 8, 0, tzinfo=UTC)
+MAX_REPORT_AGE = timedelta(hours=48)
 
 
 def _load_sensor_symbol(name: str, extra_namespace: dict[str, object] | None = None):
@@ -33,7 +35,25 @@ def _load_sensor_symbol(name: str, extra_namespace: dict[str, object] | None = N
 
 
 def _load_presence_helper():
-    return _load_sensor_symbol("_presence_tracking_available")
+    return _load_sensor_symbol("_presence_tracking_available", _presence_namespace())
+
+
+def _presence_namespace():
+    is_fresh = _load_sensor_symbol(
+        "_presence_tracker_is_fresh",
+        {
+            "UTC": UTC,
+            "datetime": datetime,
+            "timedelta": timedelta,
+            "utcnow": lambda: NOW,
+            "_PRESENCE_MAX_REPORT_AGE": MAX_REPORT_AGE,
+        },
+    )
+    return {
+        "_presence_tracker_is_fresh": is_fresh,
+        "_PRESENCE_MAX_REPORT_AGE": MAX_REPORT_AGE,
+        "utcnow": lambda: NOW,
+    }
 
 
 def _load_presence_status_helper():
@@ -46,6 +66,7 @@ def _load_presence_status_helper():
         {
             "_HOUSE_OCCUPANCY_ENTITY": "zone.home",
             "_house_empty_from_state": house_empty,
+            **_presence_namespace(),
         },
     )
 
@@ -96,7 +117,8 @@ class _FakeStates:
 
 
 def _state(state: str, **attributes: object) -> SimpleNamespace:
-    return SimpleNamespace(state=state, attributes=attributes)
+    last_reported = attributes.pop("last_reported", NOW)
+    return SimpleNamespace(state=state, attributes=attributes, last_reported=last_reported)
 
 
 def test_presence_tracking_is_disabled_when_no_persons_are_configured() -> None:
@@ -114,7 +136,7 @@ def test_person_with_a_live_phone_or_router_tracker_enables_away_detection() -> 
         states=_FakeStates([person], {"device_tracker.household_phone": tracker})
     )
 
-    assert has_tracker(hass) is True
+    assert has_tracker(hass, True) is True
 
 
 def test_missing_or_unavailable_person_tracker_does_not_enable_away_detection() -> None:
@@ -132,7 +154,7 @@ def test_missing_or_unavailable_person_tracker_does_not_enable_away_detection() 
         )
     )
 
-    assert has_tracker(hass) is False
+    assert has_tracker(hass, True) is False
 
 
 def test_unconfigured_presence_disables_current_and_historical_away_logic() -> None:
@@ -144,8 +166,8 @@ def test_unconfigured_presence_disables_current_and_historical_away_logic() -> N
         "\n    @staticmethod", 1
     )[0]
 
-    assert "if not _presence_tracking_available(self.hass):" in current_state
-    assert "if not _presence_tracking_available(self.hass):" in history_check
+    assert "if not _presence_tracking_available(self.hass, occupancy_confirmed):" in current_state
+    assert "if not _presence_tracking_available(self.hass, occupancy_confirmed):" in history_check
     assert "return False, None" in current_state
     assert "return None, _HOUSE_OCCUPANCY_ENTITY" in history_check
 
@@ -165,8 +187,8 @@ def test_partial_household_tracking_disables_away_detection() -> None:
         )
     )
 
-    assert has_tracker(hass) is False
-    status = status_helper(hass)
+    assert has_tracker(hass, True) is False
+    status = status_helper(hass, True)
     assert status["available"] is False
     assert status["status"] == "disabled_incomplete_person_coverage"
     assert status["total_people"] == 2
@@ -190,8 +212,8 @@ def test_all_persons_tracked_and_valid_zone_enables_away_detection() -> None:
         )
     )
 
-    assert has_tracker(hass) is True
-    status = status_helper(hass)
+    assert has_tracker(hass, True) is True
+    status = status_helper(hass, True)
     assert status["available"] is True
     assert status["status"] == "active_all_persons_tracked"
 
@@ -209,9 +231,49 @@ def test_unavailable_zone_home_reports_disabled_zone_status() -> None:
         )
     )
 
-    status = status_helper(hass)
+    status = status_helper(hass, True)
     assert status["available"] is False
     assert status["status"] == "disabled_zone_home_unavailable"
+
+
+def test_presence_tracking_requires_home_occupancy_confirmation() -> None:
+    has_tracker = _load_presence_helper()
+    status_helper = _load_presence_status_helper()
+    person = _state("home", source="device_tracker.household_phone")
+    hass = SimpleNamespace(
+        states=_FakeStates(
+            [person],
+            {
+                "device_tracker.household_phone": _state("home"),
+                "zone.home": _state("1"),
+            },
+        )
+    )
+
+    assert has_tracker(hass) is False
+    status = status_helper(hass)
+    assert status["available"] is False
+    assert status["status"] == "disabled_home_occupancy_not_confirmed"
+
+
+def test_stale_person_tracker_disables_current_and_historical_away_logic() -> None:
+    has_tracker = _load_presence_helper()
+    person = _state("not_home", source="device_tracker.household_phone")
+    tracker = _state(
+        "not_home",
+        last_reported=NOW - timedelta(hours=49),
+    )
+    hass = SimpleNamespace(
+        states=_FakeStates(
+            [person],
+            {
+                "device_tracker.household_phone": tracker,
+                "zone.home": _state("0"),
+            },
+        )
+    )
+
+    assert has_tracker(hass, True) is False
 
 
 def test_historical_away_and_person_coverage_do_not_backfill_leading_gaps() -> None:

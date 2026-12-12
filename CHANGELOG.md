@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.7.15
+
+- Require the Home Occupancy confirmation and a fresh report (within 48 hours)
+  from every person's source tracker before using away detection. If setup is
+  incomplete or presence is stale, assume the home is occupied and skip
+  away-day learning.
+
 ## 1.7.14
 
 - Require every configured Home Assistant `person` to have a live device

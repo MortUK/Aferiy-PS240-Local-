@@ -52,6 +52,7 @@ from .smart_outcomes import (
 _LOGGER = logging.getLogger(__name__)
 
 _UNRECORDED_ATTRIBUTES = frozenset({MATCH_ALL})
+_PRESENCE_MAX_REPORT_AGE = timedelta(hours=48)
 
 
 class AeccRecorderLeanMixin:
@@ -313,15 +314,29 @@ def _house_empty_from_state(state: str | None) -> tuple[bool | None, int | None]
     return None, None
 
 
-def _presence_tracking_available(hass: HomeAssistant) -> bool:
-    """Return whether every configured Home Assistant person has a live tracker.
+def _presence_tracker_is_fresh(state: Any, now: datetime | None = None) -> bool:
+    """Return whether a tracker has reported within the last 48 hours."""
+    last_reported = getattr(state, "last_reported", None)
+    if not isinstance(last_reported, datetime) or last_reported.tzinfo is None:
+        return False
+    current_time = now or utcnow()
+    age = current_time - last_reported.astimezone(UTC)
+    return timedelta(minutes=-5) <= age <= _PRESENCE_MAX_REPORT_AGE
+
+
+def _presence_tracking_available(
+    hass: HomeAssistant,
+    occupancy_confirmed: bool = False,
+) -> bool:
+    """Return whether occupancy is opted in and every person has a fresh tracker.
 
     ``zone.home`` is zero both when everyone is away and when presence tracking
     is missing or partial. Requiring all configured ``person`` entities to have
-    a known state backed by a live ``device_tracker.*`` source avoids falsely
-    marking the house empty when another household member is untracked or
-    offline.
+    a known state backed by a recently reporting ``device_tracker.*`` source
+    avoids treating stale or partial tracking as proof that the house is empty.
     """
+    if not occupancy_confirmed:
+        return False
     people = list(hass.states.async_all("person"))
     if not people:
         return False
@@ -332,15 +347,30 @@ def _presence_tracking_available(hass: HomeAssistant) -> bool:
         if not isinstance(source, str) or not source.startswith("device_tracker."):
             return False
         tracker = hass.states.get(source)
-        if tracker is None or tracker.state in ("unknown", "unavailable"):
+        if (
+            tracker is None
+            or tracker.state in ("unknown", "unavailable")
+            or not _presence_tracker_is_fresh(tracker)
+        ):
             return False
     return True
 
 
-def _presence_tracking_status(hass: HomeAssistant) -> dict[str, Any]:
+def _presence_tracking_status(
+    hass: HomeAssistant,
+    occupancy_confirmed: bool = False,
+) -> dict[str, Any]:
     """Return structured presence-coverage diagnostics without leaking PII."""
     people = list(hass.states.async_all("person"))
     total_people = len(people)
+    if not occupancy_confirmed:
+        return {
+            "available": False,
+            "status": "disabled_home_occupancy_not_confirmed",
+            "total_people": total_people,
+            "tracked_people": 0,
+            "untracked_people": total_people,
+        }
     if total_people == 0:
         return {
             "available": False,
@@ -358,7 +388,11 @@ def _presence_tracking_status(hass: HomeAssistant) -> dict[str, Any]:
         if not isinstance(source, str) or not source.startswith("device_tracker."):
             continue
         tracker = hass.states.get(source)
-        if tracker is not None and tracker.state not in ("unknown", "unavailable"):
+        if (
+            tracker is not None
+            and tracker.state not in ("unknown", "unavailable")
+            and _presence_tracker_is_fresh(tracker)
+        ):
             tracked_people += 1
 
     untracked_people = total_people - tracked_people
@@ -2183,7 +2217,10 @@ class AeccRuntimeAtCurrentHouseDemandSensor(
 
     def _current_recorder_history_attrs(self, now: datetime) -> dict[str, Any]:
         attrs = dict(self._recorder_history_attrs)
-        presence_status = _presence_tracking_status(self.hass)
+        occupancy_confirmed = bool(
+            self._config_entry.options.get(CONF_DEPENDENCY_HOME_OCCUPANCY, False)
+        )
+        presence_status = _presence_tracking_status(self.hass, occupancy_confirmed)
         attrs["recorder_history_away_detection_status"] = presence_status["status"]
         attrs["recorder_history_presence_total_people"] = presence_status["total_people"]
         attrs["recorder_history_presence_tracked_people"] = presence_status["tracked_people"]
@@ -2640,7 +2677,10 @@ class AeccRuntimeAtCurrentHouseDemandSensor(
         start: datetime,
         end: datetime,
     ) -> tuple[float | None, str]:
-        if not _presence_tracking_available(self.hass):
+        occupancy_confirmed = bool(
+            self._config_entry.options.get(CONF_DEPENDENCY_HOME_OCCUPANCY, False)
+        )
+        if not _presence_tracking_available(self.hass, occupancy_confirmed):
             return None, _HOUSE_OCCUPANCY_ENTITY
         try:
             history = await recorder.async_add_executor_job(
@@ -4383,7 +4423,10 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
             else:
                 net_meter_kwh = house_daily_kwh
 
-        presence_status = _presence_tracking_status(self.hass)
+        occupancy_confirmed = bool(
+            self._config_entry.options.get(CONF_DEPENDENCY_HOME_OCCUPANCY, False)
+        )
+        presence_status = _presence_tracking_status(self.hass, occupancy_confirmed)
         occupancy_tracking_available = bool(presence_status["available"])
         house_empty, occupants = self._house_empty_state()
         demand_floor_kwh = (
@@ -4447,7 +4490,10 @@ class AeccRecommendedOvernightSocSensor(AeccRuntimeAtCurrentHouseDemandSensor, R
         return house_empty
 
     def _house_empty_state(self) -> tuple[bool, int | None]:
-        if not _presence_tracking_available(self.hass):
+        occupancy_confirmed = bool(
+            self._config_entry.options.get(CONF_DEPENDENCY_HOME_OCCUPANCY, False)
+        )
+        if not _presence_tracking_available(self.hass, occupancy_confirmed):
             return False, None
         state = self.hass.states.get(_HOUSE_OCCUPANCY_ENTITY)
         if state is None:
