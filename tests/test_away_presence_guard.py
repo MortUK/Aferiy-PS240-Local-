@@ -136,7 +136,7 @@ def test_person_with_a_live_phone_or_router_tracker_enables_away_detection() -> 
         states=_FakeStates([person], {"device_tracker.household_phone": tracker})
     )
 
-    assert has_tracker(hass, True) is True
+    assert has_tracker(hass) is True
 
 
 def test_missing_or_unavailable_person_tracker_does_not_enable_away_detection() -> None:
@@ -154,7 +154,7 @@ def test_missing_or_unavailable_person_tracker_does_not_enable_away_detection() 
         )
     )
 
-    assert has_tracker(hass, True) is False
+    assert has_tracker(hass) is False
 
 
 def test_unconfigured_presence_disables_current_and_historical_away_logic() -> None:
@@ -166,8 +166,8 @@ def test_unconfigured_presence_disables_current_and_historical_away_logic() -> N
         "\n    @staticmethod", 1
     )[0]
 
-    assert "if not _presence_tracking_available(self.hass, occupancy_confirmed):" in current_state
-    assert "if not _presence_tracking_available(self.hass, occupancy_confirmed):" in history_check
+    assert "if not _presence_tracking_available(self.hass):" in current_state
+    assert "if not _presence_tracking_available(self.hass):" in history_check
     assert "return False, None" in current_state
     assert "return None, _HOUSE_OCCUPANCY_ENTITY" in history_check
 
@@ -187,8 +187,8 @@ def test_partial_household_tracking_disables_away_detection() -> None:
         )
     )
 
-    assert has_tracker(hass, True) is False
-    status = status_helper(hass, True)
+    assert has_tracker(hass) is False
+    status = status_helper(hass)
     assert status["available"] is False
     assert status["status"] == "disabled_incomplete_person_coverage"
     assert status["total_people"] == 2
@@ -212,8 +212,8 @@ def test_all_persons_tracked_and_valid_zone_enables_away_detection() -> None:
         )
     )
 
-    assert has_tracker(hass, True) is True
-    status = status_helper(hass, True)
+    assert has_tracker(hass) is True
+    status = status_helper(hass)
     assert status["available"] is True
     assert status["status"] == "active_all_persons_tracked"
 
@@ -231,12 +231,12 @@ def test_unavailable_zone_home_reports_disabled_zone_status() -> None:
         )
     )
 
-    status = status_helper(hass, True)
+    status = status_helper(hass)
     assert status["available"] is False
     assert status["status"] == "disabled_zone_home_unavailable"
 
 
-def test_presence_tracking_requires_home_occupancy_confirmation() -> None:
+def test_presence_tracking_checkbox_is_reminder_not_a_functional_gate() -> None:
     has_tracker = _load_presence_helper()
     status_helper = _load_presence_status_helper()
     person = _state("home", source="device_tracker.household_phone")
@@ -250,10 +250,10 @@ def test_presence_tracking_requires_home_occupancy_confirmation() -> None:
         )
     )
 
-    assert has_tracker(hass) is False
+    assert has_tracker(hass) is True
     status = status_helper(hass)
-    assert status["available"] is False
-    assert status["status"] == "disabled_home_occupancy_not_confirmed"
+    assert status["available"] is True
+    assert status["status"] == "active_all_persons_tracked"
 
 
 def test_stale_person_tracker_disables_current_and_historical_away_logic() -> None:
@@ -273,7 +273,7 @@ def test_stale_person_tracker_disables_current_and_historical_away_logic() -> No
         )
     )
 
-    assert has_tracker(hass, True) is False
+    assert has_tracker(hass) is False
 
 
 def test_historical_away_and_person_coverage_do_not_backfill_leading_gaps() -> None:

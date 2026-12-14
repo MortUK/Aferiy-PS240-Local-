@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.16
+
+- Keep the Home Occupancy setup checkbox informational. Away detection now
+  depends on complete person-tracker coverage and recent tracker reports, not
+  on whether the installer reminder was checked.
+
 ## 1.7.15
 
 - Require the Home Occupancy confirmation and a fresh report (within 48 hours)
