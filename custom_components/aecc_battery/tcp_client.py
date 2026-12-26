@@ -86,12 +86,15 @@ class AeccTcpClient:
             "RegDeviceManagementAddr": _SAFE_DEVICE_MANAGEMENT_REGISTERS,
         }
         async with self._io_lock:
+            # The manager can time out while opening the socket, before the
+            # response buffer is created. Keep the optional probe safe to
+            # ignore in that case too.
+            buffer = b""
             try:
                 reader, writer = await self._manager.get_reader_writer()
                 self._connected = True
                 writer.write((json.dumps(payload) + "\n").encode("utf-8"))
                 await writer.drain()
-                buffer = b""
                 async with asyncio.timeout(5):
                     while True:
                         chunk = await reader.read(4096)

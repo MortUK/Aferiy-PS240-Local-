@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.17
+
+- Prevent an optional DeviceManagement probe connection timeout from raising
+  `UnboundLocalError` during setup. The failed probe is logged and ignored so
+  setup can continue and the normal TCP reconnect path can run.
+
 ## 1.7.16
 
 - Keep the Home Occupancy setup checkbox informational. Away detection now

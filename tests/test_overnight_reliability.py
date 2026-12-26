@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 from datetime import datetime, timedelta, timezone
+import logging
 from pathlib import Path
 import textwrap
 
@@ -154,6 +155,68 @@ def test_device_management_probe_closes_socket_on_timeout_or_error() -> None:
     )[0]
 
     assert method.count("await self._close_failed_connection()") == 4
+
+
+def test_device_management_connect_timeout_is_ignored() -> None:
+    tree = ast.parse(TCP_CLIENT.read_text())
+    client_class = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "AeccTcpClient"
+    )
+    method = next(
+        node for node in client_class.body
+        if isinstance(node, ast.AsyncFunctionDef)
+        and node.name == "get_device_management_info"
+    )
+    module = ast.Module(
+        body=[
+            ast.ImportFrom(
+                module="__future__",
+                names=[ast.alias(name="annotations")],
+                level=0,
+            ),
+            ast.ClassDef(
+                name="Subject",
+                bases=[],
+                keywords=[],
+                body=[method],
+                decorator_list=[],
+            ),
+        ],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(module)
+    namespace = {
+        "asyncio": asyncio,
+        "json": __import__("json"),
+        "logging": logging,
+        "_LOGGER": logging.getLogger(__name__),
+        "_SAFE_DEVICE_MANAGEMENT_REGISTERS": [],
+    }
+    exec(compile(module, str(TCP_CLIENT), "exec"), namespace)
+    subject = namespace["Subject"]()
+    subject._connected = True
+    subject._next_serial = lambda: 1
+    close_calls = 0
+
+    async def fail_to_connect():
+        raise TimeoutError("connect timed out")
+
+    async def close_failed_connection():
+        nonlocal close_calls
+        close_calls += 1
+
+    subject._manager = type("Manager", (), {})()
+    subject._manager.get_reader_writer = fail_to_connect
+    subject._close_failed_connection = close_failed_connection
+
+    async def run_probe():
+        subject._io_lock = asyncio.Lock()
+        return await subject.get_device_management_info()
+
+    assert asyncio.run(run_probe()) is None
+    assert subject._connected is False
+    assert close_calls == 1
 
 
 def test_sensor_uses_ha_local_timezone_and_propagates_morning_uplift() -> None:
